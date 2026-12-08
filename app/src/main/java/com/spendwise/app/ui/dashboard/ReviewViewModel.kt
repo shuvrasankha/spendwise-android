@@ -3,12 +3,23 @@ package com.spendwise.app.ui.dashboard
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.spendwise.app.data.DebtRepository
+import com.spendwise.app.data.HoldingRepository
 import com.spendwise.app.data.IncomeRepository
 import com.spendwise.app.data.expenses.ExpenseRepository
 import com.spendwise.app.data.expenses.PendingWrite
 import com.spendwise.app.data.prefs.DevicePrefs
+import com.spendwise.app.domain.AS_DEBT
+import com.spendwise.app.domain.AS_INVEST
+import com.spendwise.app.domain.Checked
+import com.spendwise.app.domain.DebtCheck
+import com.spendwise.app.domain.Holding
 import com.spendwise.app.domain.Income
 import com.spendwise.app.domain.IncomeCheck
+import com.spendwise.app.domain.guessHolding
+import com.spendwise.app.domain.toDebt
+import com.spendwise.app.domain.toInvestment
+import com.spendwise.app.domain.withHolding
 import com.spendwise.app.domain.ReviewItem
 import com.spendwise.app.domain.queued
 import com.spendwise.app.domain.cardForBank
@@ -42,8 +53,14 @@ class ReviewViewModel @Inject constructor(
     private val prefs: DevicePrefs,
     private val expenses: ExpenseRepository,
     private val incomeRepo: IncomeRepository,
+    private val debts: DebtRepository,
+    holdingRepo: HoldingRepository,
     private val inbox: ShareInbox,
 ) : ViewModel() {
+
+    /** For an investment's holding; a load error leaves none, so payments save as expenses as before. */
+    val holdings: StateFlow<List<Holding>> = holdingRepo.holdings().catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val cards = combine(expenses.expenses().catch { emit(emptyList()) }, prefs.addedCards, prefs.hiddenCards, ::savedCards)
 
@@ -53,6 +70,7 @@ class ReviewViewModel @Inject constructor(
         .combine(cards) { list, cards ->
             list.map { i -> if (isCard(i.payment)) cardForBank(i.cardName, i.payment, cards)?.let { i.copy(cardName = it) } ?: i else i }
         }
+        .combine(holdings) { list, holdings -> list.map { withHolding(it, holdings) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** For "Possibly already added" on money in; a load error just leaves the hint out. */
@@ -75,7 +93,15 @@ class ReviewViewModel @Inject constructor(
             val write: PendingWrite
             val saved: String
             try {
-                if (item.income) {
+                if (item.saveAs == AS_DEBT) {
+                    val check = item.toDebt(description) as? DebtCheck.Ok ?: continue
+                    write = debts.add(check.input)
+                    saved = ""
+                } else if (item.saveAs == AS_INVEST) {
+                    val check = item.toInvestment(holdings.value) as? Checked.Ok ?: continue
+                    write = expenses.addInvestment(check.value)
+                    saved = ""
+                } else if (item.income) {
                     val check = item.toIncome(description) as? IncomeCheck.Ok ?: continue
                     write = incomeRepo.add(check.input)
                     saved = check.input.source
@@ -90,7 +116,8 @@ class ReviewViewModel @Inject constructor(
                 _error.value = FAILED
                 continue
             }
-            prefs.finishReview(item, item.category, saved)
+            // A person or holding name isn't what the payee's next expense should be called, so nothing is learned
+            if (item.saveAs == AS_DEBT || item.saveAs == AS_INVEST) discard(item).join() else prefs.finishReview(item, item.category, saved)
             // Offline, a write waits here until it reaches the server; the entry already shows meanwhile
             launch {
                 try {
@@ -107,6 +134,16 @@ class ReviewViewModel @Inject constructor(
 
     fun setCategory(item: ReviewItem, category: String) = viewModelScope.launch {
         prefs.updateSmsReview { list -> list.map { if (it.id == item.id) it.copy(category = category) else it } }
+    }
+
+    /** Expense, money in, debt or investment; an investment starts in the likeliest holding. */
+    fun setSaveAs(item: ReviewItem, saveAs: String) = viewModelScope.launch {
+        val holdingId = if (saveAs == AS_INVEST) guessHolding(item, holdings.value) else ""
+        prefs.updateSmsReview { list -> list.map { if (it.id == item.id) it.copy(saveAs = saveAs, holdingId = holdingId) else it } }
+    }
+
+    fun setHolding(item: ReviewItem, holdingId: String) = viewModelScope.launch {
+        prefs.updateSmsReview { list -> list.map { if (it.id == item.id) it.copy(saveAs = AS_INVEST, holdingId = holdingId) else it } }
     }
 
     fun discard(item: ReviewItem) = viewModelScope.launch {

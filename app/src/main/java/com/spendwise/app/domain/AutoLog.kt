@@ -24,7 +24,17 @@ data class ReviewItem(
     val payee: String = description,
     val income: Boolean = false,
     val bank: String = "",
+    /** What it saves as: "" (an expense, or money in), [AS_EXPENSE] when chosen over a guess, [AS_DEBT] or [AS_INVEST]. */
+    val saveAs: String = "",
+    /** [AS_INVEST] only: the holding it goes into. */
+    val holdingId: String = "",
 )
+
+const val AS_EXPENSE = "expense"
+/** A debt with [ReviewItem.description] as the person: money out is lent (they owe you), money in borrowed (you owe). */
+const val AS_DEBT = "debt"
+/** Money put into a holding: an expense in Savings & Investments with its holdingId (invest.js › addEntry). */
+const val AS_INVEST = "invest"
 
 /** What was last chosen for a payee: the category (spends only) and the description or source. */
 @Serializable
@@ -83,9 +93,37 @@ fun queued(list: List<ReviewItem>, item: ReviewItem): List<ReviewItem> =
 fun ReviewItem.toInput(description: String): ExpenseInput =
     ExpenseInput(amount, category, date, payment, cardName, sanitize(description, 300).ifEmpty { this.description }, "", emptyList())
 
+private fun ReviewItem.amountText() = amount.toBigDecimal().stripTrailingZeros().toPlainString()
+
 /** Money in to save, or why it can't be saved as it is (online with no bank: it needs Edit). */
 fun ReviewItem.toIncome(source: String): IncomeCheck =
-    checkIncome(amount.toBigDecimal().stripTrailingZeros().toPlainString(), date, source.trim().ifEmpty { description }, payment, bank, "", adding = true)
+    checkIncome(amountText(), date, source.trim().ifEmpty { description }, payment, bank, "", adding = true)
+
+/** The debt to save with [person], or why not; parseSms's fallbacks ("Bank payment") name nobody, so they don't count. */
+fun ReviewItem.toDebt(person: String): DebtCheck =
+    checkDebt(amountText(), if (income) I_OWE else THEY_OWE, person.takeUnless { it.trim().lowercase() in GENERIC }.orEmpty(), date, "", "", "")
+
+/** The money put into its holding, or why not (no holding picked, or it was deleted). */
+fun ReviewItem.toInvestment(holdings: List<Holding>): Checked<InvestEntryInput> =
+    checkInvestEntry(holdings.firstOrNull { it.id == holdingId }, amountText(), "", date, payment, "", repeat = false, wasSip = false)
+
+/** The holding a payment to [ReviewItem.payee] most likely went into: the one whose name matches it, or the only one; else "". */
+fun guessHolding(item: ReviewItem, holdings: List<Holding>): String {
+    val payee = item.payee.trim().lowercase()
+    val named = holdings.firstOrNull { h -> h.name.trim().lowercase().let { it.isNotEmpty() && payee.isNotEmpty() && (it in payee || payee in it) } }
+    return (named ?: holdings.singleOrNull())?.id.orEmpty()
+}
+
+/**
+ * [item] as To review shows it: a Savings & Investments payment goes into a holding unless Expense was chosen,
+ * and an investment whose holding is gone takes the likeliest one. With no holdings it stays an expense, as before.
+ */
+fun withHolding(item: ReviewItem, holdings: List<Holding>): ReviewItem {
+    if (item.income || holdings.isEmpty()) return if (item.saveAs == AS_INVEST) item.copy(saveAs = "") else item
+    val invest = item.saveAs == AS_INVEST || (item.saveAs.isEmpty() && item.category == SAVINGS_CATEGORY)
+    if (!invest || holdings.any { it.id == item.holdingId }) return item
+    return item.copy(saveAs = AS_INVEST, holdingId = guessHolding(item, holdings))
+}
 
 /** An expense of the same amount on the same day: they may have added it by hand already. */
 fun possiblyAdded(item: ReviewItem, expenses: List<Expense>): Boolean =
