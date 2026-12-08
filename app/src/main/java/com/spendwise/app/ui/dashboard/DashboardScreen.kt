@@ -10,6 +10,13 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.saveable.mapSaver
 import com.spendwise.app.domain.possiblyAdded
 import com.spendwise.app.domain.ReviewItem
+import com.spendwise.app.domain.AS_DEBT
+import com.spendwise.app.domain.AS_EXPENSE
+import com.spendwise.app.domain.AS_INVEST
+import com.spendwise.app.domain.Checked
+import com.spendwise.app.domain.DebtCheck
+import com.spendwise.app.domain.toDebt
+import com.spendwise.app.domain.toInvestment
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -389,11 +396,14 @@ private fun ToReview(
 ) {
     val c = SpendWiseTheme.colors
     val income by vm.income.collectAsStateWithLifecycle()
+    val holdings by vm.holdings.collectAsStateWithLifecycle()
     // Edits outlive scrolling the section away; keyed by the item's id
     val edits = rememberSaveable(saver = mapSaver({ it.toMap() }, { m -> mutableStateMapOf<String, String>().apply { m.forEach { (k, v) -> put(k, v as String) } } })) {
         mutableStateMapOf<String, String>()
     }
     var picking by remember { mutableStateOf<ReviewItem?>(null) }
+    var choosing by remember { mutableStateOf<ReviewItem?>(null) }
+    var pickingHolding by remember { mutableStateOf<ReviewItem?>(null) }
     fun described(item: ReviewItem) = edits[item.id] ?: item.description
     Column {
         SectionHeader(
@@ -403,8 +413,17 @@ private fun ToReview(
         )
         Caption("Read from your bank SMS. Nothing is saved until you approve it.")
         items.asReversed().forEachIndexed { i, item ->
-            val needsBank = item.income && item.toIncome(described(item)) !is IncomeCheck.Ok
-            val added = if (item.income) possiblyAdded(item, income) else possiblyAdded(item, expenses)
+            val debt = item.saveAs == AS_DEBT
+            val invest = item.saveAs == AS_INVEST
+            val plain = !debt && !invest
+            val needsBank = plain && item.income && item.toIncome(described(item)) !is IncomeCheck.Ok
+            val needsPerson = debt && item.toDebt(described(item)) !is DebtCheck.Ok
+            val needsHolding = invest && item.toInvestment(holdings) !is Checked.Ok
+            val added = when {
+                debt -> false
+                item.income -> possiblyAdded(item, income)
+                else -> possiblyAdded(item, expenses)
+            }
             Column(Modifier.padding(horizontal = Spacing.gutter).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (i > 0) HorizontalDivider(color = c.line, modifier = Modifier.padding(bottom = 4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -414,27 +433,70 @@ private fun ToReview(
                     )
                     Text(formatDate(item.date), style = SwType.label, color = c.textMuted)
                 }
+                SwButton(saveAsLabel(item), { choosing = item }, style = ButtonStyle.Secondary, compact = true)
+                if (invest) {
+                    SwButton(
+                        holdings.firstOrNull { it.id == item.holdingId }?.name ?: "Pick a holding", { pickingHolding = item },
+                        style = ButtonStyle.Secondary, compact = true, leading = SwIcons.TrendingUp,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (!item.income) SwButton(item.category, { picking = item }, style = ButtonStyle.Secondary, compact = true, leading = SwIcons.forCategory(item.category))
+                    if (!item.income && !debt && !invest) SwButton(item.category, { picking = item }, style = ButtonStyle.Secondary, compact = true, leading = SwIcons.forCategory(item.category))
                     Text(
                         (if (item.income) listOf("Money in", item.payment, item.bank) else listOf(item.payment, item.cardName))
                             .filter { it.isNotEmpty() }.joinToString(" · "),
                         style = SwType.label, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
-                SwField(
-                    described(item), { edits[item.id] = it }, if (item.income) "Source" else "Description", Modifier.fillMaxWidth(),
+                if (needsHolding) Text("Pick the holding this went into.", style = SwType.label, color = c.textMuted)
+                if (!invest) SwField(
+                    described(item), { edits[item.id] = it }, if (debt) "Person" else if (item.income) "Source" else "Description", Modifier.fillMaxWidth(),
                     supportingText = when {
                         needsBank -> "Needs the bank's name. Tap Edit to add it."
+                        needsPerson -> "Who is it with? Enter their name."
                         added -> "Possibly already added: an entry of ${money(item.amount)} is on this day."
                         else -> null
                     },
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SwButton("Approve", { vm.approve(listOf(item to described(item))) }, compact = true, leading = SwIcons.Check, enabled = !needsBank)
-                    SwButton("Edit", { vm.edit(item, described(item)); if (item.income) onAddIncome() else onAddExpense() }, style = ButtonStyle.Secondary, compact = true)
+                    SwButton(
+                        "Approve", { vm.approve(listOf(item to described(item))) }, compact = true, leading = SwIcons.Check,
+                        enabled = !needsBank && !needsPerson && !needsHolding,
+                    )
+                    // The full forms only take expenses and money in
+                    if (plain) SwButton("Edit", { vm.edit(item, described(item)); if (item.income) onAddIncome() else onAddExpense() }, style = ButtonStyle.Secondary, compact = true)
                     SwButton("Discard", { vm.discard(item) }, style = ButtonStyle.Text, compact = true)
                 }
+            }
+        }
+    }
+    choosing?.let { item ->
+        SwSheet("Save as", onDismiss = { choosing = null }) {
+            val options = if (item.income) listOf("" to "Money in", AS_DEBT to "Borrowed: you owe them")
+            else listOf(AS_EXPENSE to "Expense", AS_INVEST to "Investment", AS_DEBT to "Lent: they owe you")
+            val current = item.saveAs.ifEmpty { if (item.income) "" else AS_EXPENSE }
+            options.forEachIndexed { i, (value, label) ->
+                val unavailable = value == AS_INVEST && holdings.isEmpty()
+                ListRow(
+                    label,
+                    meta = when {
+                        unavailable -> "Add a holding in Investments first"
+                        value == current -> "Selected"
+                        else -> null
+                    },
+                    divider = i > 0,
+                    onClick = if (unavailable) null else ({ vm.setSaveAs(item, value); choosing = null }),
+                )
+            }
+        }
+    }
+    pickingHolding?.let { item ->
+        SwSheet("Holding", onDismiss = { pickingHolding = null }) {
+            holdings.forEachIndexed { i, h ->
+                ListRow(
+                    h.name, icon = SwIcons.TrendingUp, meta = if (h.id == item.holdingId) "Selected" else null,
+                    divider = i > 0, onClick = { vm.setHolding(item, h.id); pickingHolding = null },
+                )
             }
         }
     }
@@ -449,6 +511,12 @@ private fun ToReview(
             }
         }
     }
+}
+
+private fun saveAsLabel(item: ReviewItem) = when (item.saveAs) {
+    AS_DEBT -> if (item.income) "Borrowed" else "Lent"
+    AS_INVEST -> "Investment"
+    else -> if (item.income) "Money in" else "Expense"
 }
 
 /** EMIs: each plan's payments so far, what's left and when it ends (dashboard.js › renderEmis). */

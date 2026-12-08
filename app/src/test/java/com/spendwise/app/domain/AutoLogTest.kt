@@ -91,4 +91,39 @@ class AutoLogTest {
         assertEquals("Shop", read.payee)
         assertFalse(read.income)
     }
+
+    private fun holding(id: String, name: String) = Holding(id, name, "Mutual fund", null, null, null)
+
+    @Test fun debt_moneyOutIsLent_moneyInBorrowed_andNeedsARealName() {
+        val out = item("a").copy(saveAs = AS_DEBT)
+        val lent = (out.toDebt(" Rahul ") as DebtCheck.Ok).input
+        assertEquals(THEY_OWE, lent.type)
+        assertEquals("Rahul", lent.person)
+        assertEquals(450.0, lent.amount, 0.0)
+        assertEquals(out.date, lent.date)
+        assertEquals(I_OWE, (out.copy(income = true).toDebt("Rahul") as DebtCheck.Ok).input.type)
+        assertTrue(out.toDebt("Bank payment") is DebtCheck.Invalid)
+        assertTrue(out.toDebt(" ") is DebtCheck.Invalid)
+    }
+
+    @Test fun investment_goesIntoItsHolding_orWaitsForOne() {
+        val h = listOf(holding("h1", "Groww SIP"), holding("h2", "PPF"))
+        val i = item("a").copy(saveAs = AS_INVEST, holdingId = "h2")
+        val ok = (i.toInvestment(h) as Checked.Ok).value
+        assertEquals("h2", ok.holding.id)
+        assertEquals(450.0, ok.amount, 0.0)
+        assertTrue(i.copy(holdingId = "gone").toInvestment(h) is Checked.Invalid)
+    }
+
+    @Test fun savingsPayment_guessesItsHolding_butStaysAnExpenseWithoutHoldingsOrWhenChosen() {
+        val sip = item("a").copy(category = SAVINGS_CATEGORY, payee = "Groww")
+        val h = listOf(holding("h1", "PPF"), holding("h2", "Groww SIP"))
+        assertEquals(AS_INVEST, withHolding(sip, h).saveAs)
+        assertEquals("h2", withHolding(sip, h).holdingId)
+        assertEquals("", withHolding(sip, emptyList()).saveAs)
+        assertEquals(AS_EXPENSE, withHolding(sip.copy(saveAs = AS_EXPENSE), h).saveAs)
+        assertEquals("", withHolding(item("b"), h).saveAs) // not a savings payment
+        assertEquals("h1", guessHolding(item("c"), listOf(holding("h1", "PPF")))) // the only one
+        assertEquals("", guessHolding(item("c"), h))
+    }
 }
